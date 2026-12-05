@@ -3414,6 +3414,15 @@ function removeBotNameOrAlias(authorChannelId, text) {
  * Configure Script Property: TOP_CHAT_API_TOKEN
  * Worker POSTs authenticated JSON requests here.
  *************************************************/
+function getTopChatShopCatalog() {
+  return [
+    { id: 'name_color', name: 'Name Color', description: 'golden username styling', price: 300, oneTime: true },
+    { id: 'chat_highlight', name: 'Chat Highlight', description: 'glow effect on your chat and profile', price: 500, oneTime: true },
+    { id: 'vip_badge', name: 'VIP Badge', description: 'VIP badge on your name and profile', price: 1000, oneTime: true },
+    { id: 'special_title', name: 'Special Title', description: 'gem collector title on your profile', price: 1000, oneTime: true }
+  ];
+}
+
 function doPost(e) {
   const props = PropertiesService.getScriptProperties();
   const expected = props.getProperty('TOP_CHAT_API_TOKEN') || '';
@@ -3428,6 +3437,83 @@ function doPost(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
 
+  if (body.action === 'shop_info') {
+    const result = getViewerGems(body.username);
+    const user = result.user;
+    user.shopInventory = user.shopInventory && typeof user.shopInventory === 'object' ? user.shopInventory : {};
+    user.shopHistory = Array.isArray(user.shopHistory) ? user.shopHistory : [];
+    user.shopPurchases = user.shopPurchases && typeof user.shopPurchases === 'object' ? user.shopPurchases : {};
+    user.channelId = String(body.channelId || user.channelId || '');
+    saveGemsData(result.data);
+    flushLocalGemsData();
+    return ContentService.createTextOutput(JSON.stringify({
+      ok: true, username: user.name || body.username, balance: Number(user.gems || 0),
+      inventory: user.shopInventory, history: user.shopHistory.slice(-30).reverse(),
+      catalog: getTopChatShopCatalog()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  if (body.action === 'shop_purchase') {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(10000)) {
+      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'purchase_busy' }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+    try {
+      const username = String(body.username || '').trim();
+      const itemId = String(body.itemId || '').trim();
+      const purchaseId = String(body.purchaseId || '').trim().slice(0, 100);
+      if (!username || !itemId || !purchaseId) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'invalid_purchase' }))
+          .setMimeType(ContentService.MimeType.JSON);
+      }
+      const item = getTopChatShopCatalog().filter(function(x) { return x.id === itemId; })[0];
+      if (!item) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'item_not_found' }))
+          .setMimeType(ContentService.MimeType.JSON);
+      }
+      const result = getViewerGems(username);
+      const user = result.user;
+      user.shopInventory = user.shopInventory && typeof user.shopInventory === 'object' ? user.shopInventory : {};
+      user.shopHistory = Array.isArray(user.shopHistory) ? user.shopHistory : [];
+      user.shopPurchases = user.shopPurchases && typeof user.shopPurchases === 'object' ? user.shopPurchases : {};
+      user.channelId = String(body.channelId || user.channelId || '');
+      if (user.shopPurchases[purchaseId]) {
+        return ContentService.createTextOutput(JSON.stringify({
+          ok: true, duplicate: true, balance: Number(user.gems || 0), inventory: user.shopInventory,
+          message: 'purchase already processed'
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+      if (item.oneTime && user.shopInventory[item.id]) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'already_owned' }))
+          .setMimeType(ContentService.MimeType.JSON);
+      }
+      if (Number(user.gems || 0) < item.price) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'insufficient_gems' }))
+          .setMimeType(ContentService.MimeType.JSON);
+      }
+      user.gems = Number(user.gems || 0) - item.price;
+      user.shopInventory[item.id] = true;
+      const entry = { itemId: item.id, itemName: item.name, price: item.price, createdAt: new Date().toISOString() };
+      user.shopHistory.push(entry);
+      if (user.shopHistory.length > 100) user.shopHistory = user.shopHistory.slice(-100);
+      user.shopPurchases[purchaseId] = { itemId: item.id, createdAt: entry.createdAt };
+      const purchaseKeys = Object.keys(user.shopPurchases);
+      if (purchaseKeys.length > 300) {
+        purchaseKeys.slice(0, purchaseKeys.length - 300).forEach(function(key) { delete user.shopPurchases[key]; });
+      }
+      result.data[result.key] = user;
+      saveGemsData(result.data);
+      flushLocalGemsData();
+      return ContentService.createTextOutput(JSON.stringify({
+        ok: true, balance: user.gems, inventory: user.shopInventory,
+        message: item.name + ' unlocked successfully'
+      })).setMimeType(ContentService.MimeType.JSON);
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
   if (body.action === 'viewers') {
     const data = getGemsData();
     const viewers = Object.keys(data).map(function(key) {
@@ -3436,7 +3522,9 @@ function doPost(e) {
       const xp = Number(user.xp || 0);
       return {
         username: String(user.name || key).replace(/^@/, ''),
+        channelId: String(user.channelId || ''),
         gems: typeof raw === 'number' ? raw : Number(user.gems || 0),
+        shopInventory: user.shopInventory && typeof user.shopInventory === 'object' ? user.shopInventory : {},
         xp: xp,
         level: Math.floor(xp / 10) + 1,
         messages: Number(user.messages || 0),
